@@ -7,6 +7,11 @@ type CreateJobResponse = {
   status_endpoint_url?: string;
   creation_date?: string;
   deletion_date?: string;
+  gen_xml?: boolean;
+  gen_midi?: boolean;
+  gen_midi_quant?: boolean;
+  gen_gp5?: boolean;
+  gen_pdf?: boolean;
 };
 
 type JobStatusResponse = {
@@ -65,6 +70,12 @@ function resultEndpointForOutput(output: string): string {
   return output.toLowerCase();
 }
 
+function resultFileExtension(output: string): string {
+  if (output.toLowerCase() === "mxml") return "mxml";
+  if (output.toLowerCase() === "midi") return "mid";
+  return output.toLowerCase();
+}
+
 loadDotEnv();
 
 const API_KEY = process.env.KLANGIO_API_KEY ?? process.env.API_KEY;
@@ -80,6 +91,8 @@ const WEBHOOK_URL = process.env.KLANGIO_WEBHOOK_URL;
 const POLL_INTERVAL_MS = Number(process.env.KLANGIO_POLL_INTERVAL_MS ?? "2000");
 const POLL_TIMEOUT_MS = Number(process.env.KLANGIO_POLL_TIMEOUT_MS ?? "120000");
 const SHOULD_DOWNLOAD = (process.env.KLANGIO_DOWNLOAD_RESULT ?? "true").toLowerCase() !== "false";
+const DOWNLOAD_RETRY_COUNT = Number(process.env.KLANGIO_DOWNLOAD_RETRY_COUNT ?? "15");
+const DOWNLOAD_RETRY_MS = Number(process.env.KLANGIO_DOWNLOAD_RETRY_MS ?? "1500");
 
 if (!API_KEY) {
   throw new Error(
@@ -139,23 +152,59 @@ async function fetchJobStatus(statusUrl: string): Promise<JobStatusResponse> {
 async function downloadResult(jobId: string, output: string): Promise<void> {
   const endpoint = resultEndpointForOutput(output);
   const resultUrl = new URL(`/job/${jobId}/${endpoint}`, API_BASE).toString();
-  const response = await fetch(resultUrl, {
-    method: "GET",
-    headers: {
-      "kl-api-key": API_KEY
-    }
-  });
+  let lastBody = "";
+  let lastStatus = 0;
 
-  if (!response.ok) {
+  for (let attempt = 1; attempt <= DOWNLOAD_RETRY_COUNT; attempt += 1) {
+    const response = await fetch(resultUrl, {
+      method: "GET",
+      headers: {
+        "kl-api-key": API_KEY
+      }
+    });
+
+    if (response.ok) {
+      const outExt = resultFileExtension(output);
+      const outputPath =
+        process.env.KLANGIO_RESULT_FILE && OUTPUTS.length === 1
+          ? process.env.KLANGIO_RESULT_FILE
+          : `klangio-${jobId}.${outExt}`;
+      const content = Buffer.from(await response.arrayBuffer());
+      await writeFile(outputPath, content);
+      console.log(`Saved result to ${outputPath}`);
+      return;
+    }
+
     const body = await response.text();
+    lastBody = body;
+    lastStatus = response.status;
+
+    const isBlobNotReady =
+      response.status === 404 &&
+      (body.includes(`"code":"KL003"`) || body.toLowerCase().includes("blob does not exist"));
+
+    if (isBlobNotReady && attempt < DOWNLOAD_RETRY_COUNT) {
+      console.log(
+        `Result ${endpoint} not ready yet (attempt ${attempt}/${DOWNLOAD_RETRY_COUNT}); retrying in ${DOWNLOAD_RETRY_MS}ms`
+      );
+      await sleep(DOWNLOAD_RETRY_MS);
+      continue;
+    }
+
     throw new Error(`Failed to download ${endpoint} (${response.status}): ${body}`);
   }
 
-  const outExt = output.toLowerCase();
-  const outputPath = process.env.KLANGIO_RESULT_FILE ?? `klangio-${jobId}.${outExt}`;
-  const content = Buffer.from(await response.arrayBuffer());
-  await writeFile(outputPath, content);
-  console.log(`Saved result to ${outputPath}`);
+  throw new Error(`Failed to download ${endpoint} (${lastStatus}): ${lastBody}`);
+}
+
+function wasOutputGenerated(job: CreateJobResponse, output: string): boolean {
+  const normalized = output.toLowerCase();
+  if (normalized === "mxml" || normalized === "xml") return job.gen_xml ?? true;
+  if (normalized === "midi") return job.gen_midi ?? true;
+  if (normalized === "midi_quant" || normalized === "midi_unq") return job.gen_midi_quant ?? true;
+  if (normalized === "gp5") return job.gen_gp5 ?? true;
+  if (normalized === "pdf") return job.gen_pdf ?? true;
+  return true;
 }
 
 async function main(): Promise<void> {
@@ -173,7 +222,13 @@ async function main(): Promise<void> {
 
     if (isCompletedStatus(status)) {
       if (SHOULD_DOWNLOAD) {
-        await downloadResult(job.job_id, OUTPUTS[0]);
+        for (const output of OUTPUTS) {
+          if (!wasOutputGenerated(job, output)) {
+            console.log(`Skipping ${output}: API response indicates it was not generated for this job.`);
+            continue;
+          }
+          await downloadResult(job.job_id, output);
+        }
       }
       return;
     }
